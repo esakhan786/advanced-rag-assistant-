@@ -12,6 +12,8 @@ exactly what the pipeline does, in order.
 """
 
 import logging
+import time
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeout
 from typing import Dict, List
 
 from langchain_community.retrievers import BM25Retriever
@@ -24,6 +26,7 @@ import config
 from llm_client import get_chat_model
 
 logger = logging.getLogger(__name__)
+_QUERY_EXPANSION_EXECUTOR = ThreadPoolExecutor(max_workers=1)
 
 
 # ---------------------------------------------------------------------------
@@ -50,7 +53,11 @@ MULTI_QUERY_PROMPT = ChatPromptTemplate.from_messages(
 )
 
 
-def generate_query_variants(question: str, history: str = "") -> List[str]:
+def generate_query_variants(
+    question: str,
+    history: str = "",
+    enable_multi_query: bool | None = None,
+) -> List[str]:
     """
     Ask the LLM to rewrite the question in a few different ways.
 
@@ -62,6 +69,10 @@ def generate_query_variants(question: str, history: str = "") -> List[str]:
     Passing the conversation history also fixes follow-up questions: "does it
     apply to enterprise customers?" is rewritten into something searchable
     like "does the refund policy apply to enterprise customers?".
+
+    A configurable timeout (MULTI_QUERY_TIMEOUT_SECS) caps how long we wait
+    for the Gemini API. If it does not respond in time, we fall back to the
+    original question only so the pipeline is never blocked indefinitely.
 
     Args:
         question: The user's original question.
@@ -79,15 +90,50 @@ def generate_query_variants(question: str, history: str = "") -> List[str]:
     """
     queries = [question]
 
-    try:
+    use_multi_query = (
+        config.ENABLE_MULTI_QUERY
+        if enable_multi_query is None
+        else enable_multi_query
+    )
+    if not use_multi_query:
+        logger.info(
+            "[retrieval] Query expansion disabled for this request. "
+            "Using the original query."
+        )
+        return queries
+
+    def _call_llm() -> str:
         chain = MULTI_QUERY_PROMPT | get_chat_model() | StrOutputParser()
-        response = chain.invoke(
+        return chain.invoke(
             {
                 "question": question,
                 "history": history or "(none)",
                 "num_variants": config.NUM_QUERY_VARIANTS,
             }
         )
+
+    timeout = config.MULTI_QUERY_TIMEOUT_SECS
+    t0 = time.perf_counter()
+
+    try:
+        if timeout > 0:
+            future: Future = _QUERY_EXPANSION_EXECUTOR.submit(_call_llm)
+            try:
+                response = future.result(timeout=timeout)
+            except FuturesTimeout:
+                future.cancel()
+                logger.warning(
+                    "[retrieval] Multi-query expansion timed out after %.1fs. "
+                    "Using original query only. Raise MULTI_QUERY_TIMEOUT_SECS to wait longer.",
+                    timeout,
+                )
+                return queries
+        else:
+            response = _call_llm()
+
+        elapsed = time.perf_counter() - t0
+        logger.info("[retrieval] Query expansion took %.2fs", elapsed)
+
         for line in response.split("\n"):
             cleaned = line.strip(" -*0123456789.").strip()
             if cleaned and cleaned.lower() != question.lower():
@@ -212,6 +258,10 @@ def hybrid_retrieve(
     This is the "Hybrid Retrieval" technique. With 4 queries we perform 8
     searches (4 semantic + 4 keyword) and merge them into one candidate list.
 
+    Searches are executed concurrently using a thread pool so all FAISS and
+    BM25 calls run in parallel instead of one after another. With 4 queries
+    this cuts retrieval wall time by roughly 4×.
+
     Args:
         queries: The original question plus its rewritten variants.
         store: The vector database.
@@ -220,11 +270,34 @@ def hybrid_retrieve(
     Returns:
         The fused list of candidate child chunks (at most HYBRID_TOP_K).
     """
+    t0 = time.perf_counter()
+
+    # Build a list of (function, args) pairs — one task per search call.
+    search_tasks = []
+    for query in queries:
+        search_tasks.append((search_vector_store, (store, query, config.VECTOR_TOP_K)))
+        search_tasks.append((search_keywords, (keyword_retriever, query)))
+
     ranked_lists: List[List[Document]] = []
 
-    for query in queries:
-        ranked_lists.append(search_vector_store(store, query, config.VECTOR_TOP_K))
-        ranked_lists.append(search_keywords(keyword_retriever, query))
+    # Run all searches concurrently. FAISS is thread-safe for reads; BM25 is
+    # a pure Python function with no shared mutable state, so this is safe.
+    with ThreadPoolExecutor(max_workers=min(len(search_tasks), 8)) as pool:
+        futures = [pool.submit(fn, *args) for fn, args in search_tasks]
+        for future in futures:
+            try:
+                ranked_lists.append(future.result())
+            except Exception as err:
+                logger.warning("[retrieval] Parallel search task failed: %s", err)
+                ranked_lists.append([])
+
+    elapsed = time.perf_counter() - t0
+    logger.info(
+        "[retrieval] Hybrid retrieve: %d searches in %.2fs → %d candidates before fusion",
+        len(search_tasks),
+        elapsed,
+        sum(len(r) for r in ranked_lists),
+    )
 
     return fuse_results(ranked_lists, config.HYBRID_TOP_K)
 

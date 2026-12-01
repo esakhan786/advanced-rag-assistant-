@@ -190,6 +190,29 @@ CROSS_ENCODER_MODEL = os.getenv(
 # How many previous question/answer pairs are fed back into the prompt.
 MEMORY_WINDOW = _get_int("MEMORY_WINDOW", 4)
 
+# ---------------------------------------------------------------------------
+# Performance tuning
+# ---------------------------------------------------------------------------
+
+# Set to "false" to skip multi-query expansion entirely and use only the
+# original question. This eliminates the first Gemini API call (~5-15 s on
+# the free tier) at the cost of slightly lower retrieval recall.
+# "true" keeps the full advanced pipeline.
+ENABLE_MULTI_QUERY = os.getenv("ENABLE_MULTI_QUERY", "false").strip().lower() != "false"
+
+# Hard timeout (seconds) for the query-expansion LLM call. If Gemini does not
+# respond within this time the pipeline falls back to the original query only,
+# so a slow API never blocks an answer. Set to 0 to disable the timeout.
+MULTI_QUERY_TIMEOUT_SECS = float(os.getenv("MULTI_QUERY_TIMEOUT_SECS", "10"))
+
+# Bound chat-model requests so a stalled provider cannot leave the chat pending.
+LLM_REQUEST_TIMEOUT_SECS = _get_int("LLM_REQUEST_TIMEOUT_SECS", 20)
+
+# Stream the final answer token-by-token in the Streamlit UI instead of
+# waiting for the full response. Set to "false" only if your Gemini version
+# does not support streaming.
+ENABLE_STREAMING = os.getenv("ENABLE_STREAMING", "true").strip().lower() != "false"
+
 
 def check_llm_key() -> None:
     """
@@ -291,4 +314,7 @@ def describe_settings() -> dict:
         "Vector DB": VECTOR_DB,
         "Parent chunk size": PARENT_CHUNK_SIZE,
         "Child chunk size": CHILD_CHUNK_SIZE,
+        "Multi-query": "on" if ENABLE_MULTI_QUERY else "off (faster)",
+        "Query timeout": f"{MULTI_QUERY_TIMEOUT_SECS:.0f}s",
+        "Streaming": "on" if ENABLE_STREAMING else "off",
     }

@@ -13,28 +13,40 @@ why anything we want to keep (the chat history, the loaded pipeline) is stored
 in `st.session_state`.
 """
 
+import hashlib
 import logging
+import time
+from pathlib import Path
 
 import streamlit as st
 
 import config
 from src.indexing import (
     build_index,
-    clear_index,
     index_exists,
     index_summary,
     update_index,
 )
-from src.ingestion import SUPPORTED_EXTENSIONS, load_documents_from_folder
-from src.landing_page import render_landing_page
+from src.ingestion import (
+    SUPPORTED_EXTENSIONS,
+    load_document,
+    load_documents_from_folder,
+)
 from src.memory import add_exchange, clear_memory, create_memory
-from src.rag_pipeline import answer_question, load_pipeline
+from src.rag_pipeline import (
+    generate_answer,
+    load_pipeline,
+    retrieve_for_question,
+    stream_answer,
+)
+from src.refinement import describe_source
 from src.reranking import reranker_status
 
 # Show our own INFO messages, but keep third-party libraries (httpx, faiss,
 # openai) at WARNING so the terminal stays readable during a demo.
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 logging.getLogger("src").setLevel(logging.INFO)
+logger = logging.getLogger(__name__)
 
 st.set_page_config(page_title="Advanced RAG Assistant", page_icon="📚", layout="wide")
 
@@ -46,8 +58,6 @@ def init_session_state() -> None:
     Streamlit reruns the script constantly, so without this guard we would
     wipe the chat history on every single click.
     """
-    if "current_page" not in st.session_state:
-        st.session_state.current_page = "🏠 Project Overview"
     if "memory" not in st.session_state:
         st.session_state.memory = create_memory()
     if "messages" not in st.session_state:
@@ -56,6 +66,8 @@ def init_session_state() -> None:
         st.session_state.messages = []
     if "pipeline" not in st.session_state:
         st.session_state.pipeline = None
+    if "indexed_upload_digests" not in st.session_state:
+        st.session_state.indexed_upload_digests = set()
 
 
 def get_pipeline():
@@ -81,176 +93,166 @@ def get_pipeline():
     return st.session_state.pipeline
 
 
-def save_uploaded_files(uploaded_files) -> list:
-    """
-    Write files uploaded in the browser into `data/documents`.
-
-    The LangChain loaders read from disk, so an uploaded file has to be saved
-    before it can be processed. Keeping them in the same folder as the sample
-    documents also means a future "Rebuild" picks them up automatically.
-
-    Args:
-        uploaded_files: Files returned by `st.file_uploader`.
-
-    Returns:
-        A list of the saved file paths.
-    """
+def save_uploaded_files(
+    uploaded_files, processed_digests: set[str]
+) -> list[tuple[Path, str]]:
+    """Save new uploads without overwriting different content under the same name."""
     config.DOCUMENTS_DIR.mkdir(parents=True, exist_ok=True)
-    saved_paths = []
+    saved_files = []
+    pending_digests = set()
 
     for uploaded_file in uploaded_files:
-        destination = config.DOCUMENTS_DIR / uploaded_file.name
-        destination.write_bytes(uploaded_file.getbuffer())
-        saved_paths.append(destination)
+        filename = Path(uploaded_file.name).name
+        if not filename:
+            raise ValueError("An uploaded document must have a filename.")
+        content = uploaded_file.getvalue()
+        digest = hashlib.sha256(content).hexdigest()
+        if digest in processed_digests or digest in pending_digests:
+            continue
 
-    return saved_paths
+        destination = config.DOCUMENTS_DIR / filename
+        if destination.exists():
+            existing_digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+            if existing_digest != digest:
+                destination = destination.with_name(
+                    f"{destination.stem}_{digest[:12]}{destination.suffix}"
+                )
+
+        if destination.exists():
+            existing_digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+            if existing_digest != digest:
+                raise FileExistsError(
+                    f"An uploaded file already exists at {destination.name} "
+                    "with different content."
+                )
+        else:
+            destination.write_bytes(content)
+
+        saved_files.append((destination, digest))
+        pending_digests.add(digest)
+
+    return saved_files
 
 
-def render_sidebar() -> bool:
+def render_sidebar() -> tuple[bool, bool]:
     """
     Draw the sidebar: configuration, document management and chat controls.
 
     Returns:
-        True if the user switched on "Show Retrieval Details".
+        Whether retrieval details and multi-query expansion are enabled.
     """
     with st.sidebar:
-        st.markdown("### 🧭 Navigation")
-        if st.button("🏠 ← Return to Landing Page", key="sidebar_back_btn", use_container_width=True):
-            st.session_state.current_page = "🏠 Project Overview"
-            st.rerun()
-
-        st.divider()
-        st.header("⚙️ Configuration")
-
-        # Changing this only affects the running app. To make it permanent
-        # (and to use the command-line scripts) edit VECTOR_DB in your .env.
-        options = ["faiss", "pinecone"]
-        chosen_db = st.selectbox(
-            "Vector database",
-            options,
-            index=options.index(config.VECTOR_DB) if config.VECTOR_DB in options else 0,
-            help="FAISS runs locally. Pinecone needs an API key in your .env file.",
-        )
-        if chosen_db != config.VECTOR_DB:
-            config.VECTOR_DB = chosen_db
-            st.session_state.pipeline = None
-
-        for name, value in config.describe_settings().items():
-            st.caption(f"**{name}:** {value}")
-
-        # Shows "cross-encoder (...)" normally, or tells you the simple
-        # keyword fallback is active because PyTorch could not be loaded.
-        st.caption(f"**Reranker:** {reranker_status()}")
-
-        st.divider()
+        st.header(":material/folder_open: Knowledge base")
         render_document_management()
 
-        st.divider()
-        st.header("💬 Chat controls")
+        with st.expander("Assistant settings"):
+            options = ["faiss", "pinecone"]
+            chosen_db = st.selectbox(
+                "Vector database",
+                options,
+                index=options.index(config.VECTOR_DB) if config.VECTOR_DB in options else 0,
+                help="FAISS runs locally. Pinecone needs an API key.",
+            )
+            if chosen_db != config.VECTOR_DB:
+                config.VECTOR_DB = chosen_db
+                st.session_state.pipeline = None
+
+            for name, value in config.describe_settings().items():
+                if name not in {"Multi-query", "Query timeout"}:
+                    st.caption(f"**{name}:** {value}")
+
+            st.caption(f"**Reranker:** {reranker_status()}")
+            enable_multi_query = st.toggle(
+                "Query expansion",
+                value=False,
+                help="Improves recall but adds an LLM request. Turn off for faster answers.",
+            )
+            show_debug = st.toggle(
+                "Show retrieval details",
+                value=False,
+                help="Inspect retrieved chunks, reranking, and stage timings.",
+            )
 
         if st.button("Clear conversation", width="stretch"):
             clear_memory(st.session_state.memory)
             st.session_state.messages = []
             st.rerun()
 
-        show_debug = st.toggle(
-            "Show Retrieval Details",
-            value=False,
-            help="See the queries, retrieved chunks, reranked chunks and final context.",
-        )
-
-    return show_debug
+    return show_debug, enable_multi_query
 
 
 def render_document_management() -> None:
-    """
-    Draw the document upload and index-building part of the sidebar.
+    """Upload documents and add them to the index automatically."""
 
-    These three buttons map directly onto the three functions in
-    `src/indexing.py`: build (from scratch), update (add new files) and clear.
-    """
-    st.header("📄 Documents")
+    uploaded_files = st.file_uploader(
+        "Add documents",
+        type=[extension.lstrip(".") for extension in sorted(SUPPORTED_EXTENSIONS)],
+        accept_multiple_files=True,
+        key="knowledge_base_upload",
+        help="PDF, DOCX, and TXT files are indexed as soon as you upload them.",
+    )
+
+    if uploaded_files:
+        process_uploaded_files(uploaded_files)
 
     if index_exists():
         summary = index_summary()
         st.success(
-            f"Index ready: {summary['children']} child chunks "
-            f"from {len(summary['files'])} file(s)."
+            f"{summary['children']:,} searchable chunks · "
+            f"{len(summary['files'])} documents"
         )
-        with st.expander("Indexed files"):
+        with st.expander(f"View indexed documents ({len(summary['files'])})"):
             for filename in summary["files"]:
-                st.write(f"- {filename}")
+                st.write(filename)
     else:
-        st.info("No index yet. Build one to start asking questions.")
-
-    uploaded_files = st.file_uploader(
-        "Upload documents",
-        type=[extension.lstrip(".") for extension in sorted(SUPPORTED_EXTENSIONS)],
-        accept_multiple_files=True,
-    )
-
-    if uploaded_files and st.button("Save uploaded files", width="stretch"):
-        saved = save_uploaded_files(uploaded_files)
-        st.success(f"Saved {len(saved)} file(s) to data/documents.")
-
-    if st.button("🔨 Build Vector DB", width="stretch"):
-        run_build()
-
-    if st.button("➕ Update Vector DB", width="stretch"):
-        run_update()
-
-    if st.button("🗑️ Clear / Rebuild", width="stretch"):
-        clear_index()
-        st.session_state.pipeline = None
-        st.success("Index cleared. Click 'Build Vector DB' to start again.")
+        st.info("Upload a document to create your knowledge base.")
 
 
-def run_build() -> None:
-    """
-    Rebuild the whole index from everything in `data/documents`.
-
-    Shows a spinner while OpenAI embeds the chunks, because this is the one
-    step that can take a while (and costs a few cents).
-    """
+def process_uploaded_files(uploaded_files) -> None:
+    """Incrementally index new uploads and prepare retrieval for the next question."""
+    processed_digests = st.session_state.indexed_upload_digests
     try:
-        with st.spinner("Loading documents, chunking and embedding..."):
-            documents = load_documents_from_folder(config.DOCUMENTS_DIR)
-            stats = build_index(documents)
+        saved_files = save_uploaded_files(uploaded_files, processed_digests)
+        if not saved_files:
+            return
 
-        st.session_state.pipeline = None
-        st.success(
-            f"Indexed {stats['documents']} pages -> {stats['parents']} parent chunks "
-            f"-> {stats['children']} child chunks."
-        )
-    except Exception as error:
-        st.error(f"Build failed: {error}")
+        with st.spinner("Reading and indexing new documents..."):
+            if index_exists():
+                new_documents = []
+                for path, _ in saved_files:
+                    new_documents.extend(load_document(path))
+                if not new_documents:
+                    processed_digests.update(digest for _, digest in saved_files)
+                    st.warning("No searchable text was found in the uploaded files.")
+                    return
 
+                stats = update_index(new_documents)
+                added_children = stats.get("added_children", stats.get("children", 0))
+            else:
+                all_documents = load_documents_from_folder(config.DOCUMENTS_DIR)
+                if not all_documents:
+                    processed_digests.update(digest for _, digest in saved_files)
+                    st.warning("No searchable text was found in the uploaded files.")
+                    return
+                stats = build_index(all_documents)
+                added_children = stats["children"]
 
-def run_update() -> None:
-    """
-    Add any new documents to the existing index without rebuilding it.
+            processed_digests.update(digest for _, digest in saved_files)
+            if added_children:
+                st.session_state.pipeline = load_pipeline()
 
-    Chunks that were already indexed are detected by their id and skipped, so
-    clicking this twice does not create duplicates.
-    """
-    try:
-        with st.spinner("Adding new documents to the index..."):
-            documents = load_documents_from_folder(config.DOCUMENTS_DIR)
-            stats = update_index(documents)
-
-        st.session_state.pipeline = None
-        if "added_children" in stats:
+        if added_children:
             st.success(
-                f"Added {stats['added_children']} new chunks "
-                f"(skipped {stats['skipped_children']} already indexed)."
+                f"Added {added_children:,} searchable chunks. "
+                "Your documents are ready for questions."
             )
         else:
-            st.success(f"Built a new index with {stats['children']} chunks.")
+            st.info("These documents are already in your knowledge base.")
     except Exception as error:
-        st.error(f"Update failed: {error}")
+        st.error(f"Could not index uploaded documents: {error}")
 
 
-def render_debug_panel(debug: dict) -> None:
+def render_debug_panel(debug: dict, timings: dict = None) -> None:
     """
     Show what happened inside the pipeline for this question.
 
@@ -260,6 +262,7 @@ def render_debug_panel(debug: dict) -> None:
 
     Args:
         debug: The "debug" dictionary returned by `answer_question`.
+        timings: Optional per-stage timing dictionary from the pipeline.
     """
     with st.expander("🔍 Retrieval details", expanded=False):
         st.markdown("**1. Original query**")
@@ -284,6 +287,23 @@ def render_debug_panel(debug: dict) -> None:
             f"**5. Final context sent to the LLM ({len(debug['final_context'])} chunks)**"
         )
         show_chunks(debug["final_context"])
+
+        if timings:
+            st.markdown("**6. Pipeline latency breakdown**")
+            timing_labels = {
+                "query_expansion_s": "Query expansion (Gemini)",
+                "hybrid_retrieve_s": "Hybrid retrieval (parallel)",
+                "recover_parents_s": "Parent recovery",
+                "rerank_s": "Cross-encoder reranking",
+                "refine_context_s": "Context refinement",
+                "generate_answer_s": "Answer generation (Gemini)",
+                "total_s": "TOTAL",
+            }
+            for key, label in timing_labels.items():
+                if key in timings:
+                    val = timings[key]
+                    bar = "█" * int(val * 5)
+                    st.caption(f"`{label}`: **{val:.2f}s** {bar}")
 
 
 def show_chunks(chunks: list, limit: int = 5) -> None:
@@ -321,48 +341,31 @@ def render_sources(sources: list) -> None:
     st.markdown("**Sources:**\n\n" + "\n".join(lines))
 
 
+def generate_streaming_answer(question: str, context_text: str, memory) -> str:
+    """Stream an answer when possible, and show a readable fallback on failure."""
+    try:
+        answer = st.write_stream(stream_answer(question, context_text, memory))
+        if answer and answer.strip():
+            return answer
+        logger.warning("Answer streaming returned no text. Falling back to a normal request.")
+    except Exception as error:
+        logger.warning(
+            "Answer streaming failed (%s). Falling back to a normal request.",
+            error,
+        )
+
+    answer = generate_answer(question, context_text, memory)
+    st.markdown(answer)
+    return answer
+
+
 def main() -> None:
     """
     Draw the page and handle one chat turn per rerun.
     """
     init_session_state()
 
-    def switch_to_chat():
-        st.session_state.current_page = "💬 Live Assistant"
-        st.rerun()
-
-    # Route 1: Landing Page (Project Overview - Clean, Full-Width, No Sidebar)
-    if st.session_state.current_page == "🏠 Project Overview":
-        # Completely hide Streamlit sidebar and its toggle on the landing page
-        st.markdown(
-            """
-            <style>
-            [data-testid="stSidebar"], section[data-testid="stSidebar"], [data-testid="collapsedControl"] {
-                display: none !important;
-            }
-            .main .block-container {
-                max-width: 1240px !important;
-                padding-top: 1.5rem !important;
-                padding-bottom: 5rem !important;
-                padding-left: 2rem !important;
-                padding-right: 2rem !important;
-            }
-            </style>
-            """,
-            unsafe_allow_html=True,
-        )
-        render_landing_page(get_pipeline, answer_question, switch_to_chat)
-        return
-
-    # Route 2: Full Interactive Multi-turn Chat Assistant (With Sidebar)
-    show_debug = render_sidebar()
-
-    # Top return button
-    top_col1, top_col2 = st.columns([1.5, 4.5])
-    with top_col1:
-        if st.button("🏠 ← Return to Landing Page", key="chat_top_back_landing", use_container_width=True):
-            st.session_state.current_page = "🏠 Project Overview"
-            st.rerun()
+    show_debug, enable_multi_query = render_sidebar()
 
     if config.LLM_PROVIDER == "gemini":
         has_key = bool(config.GEMINI_API_KEY)
@@ -385,15 +388,15 @@ def main() -> None:
 
     if not index_exists():
         st.info(
-            "Nothing is indexed yet. Use **Build Vector DB** in the sidebar to "
-            "index the sample documents (or upload your own first)."
+            "Upload a PDF, DOCX, or TXT from the sidebar. It will be indexed "
+            "automatically, and you can ask questions as soon as processing finishes."
         )
         return
 
-    st.title("💬 Advanced RAG Assistant")
+    st.title("Advanced RAG Assistant")
     st.caption(
-        "Hybrid retrieval · Multi-query · Parent-child chunks · "
-        "Cross-encoder reranking · Context refinement"
+        "Automatic incremental indexing · Hybrid search · "
+        "Citation-backed answers"
     )
 
     # Redraw the conversation so far. Streamlit forgets the screen on every
@@ -406,6 +409,10 @@ def main() -> None:
                 if show_debug and message.get("debug"):
                     render_debug_panel(message["debug"])
 
+    pipeline = get_pipeline()
+    if pipeline is None:
+        return
+
     question = st.chat_input("Ask a question about your documents...")
     if not question:
         return
@@ -414,31 +421,69 @@ def main() -> None:
     with st.chat_message("user"):
         st.markdown(question)
 
-    pipeline = get_pipeline()
-    if pipeline is None:
-        return
-
     with st.chat_message("assistant"):
-        with st.spinner("Searching documents and writing an answer..."):
-            try:
-                result = answer_question(question, pipeline, st.session_state.memory)
-            except Exception as error:
-                st.error(f"Something went wrong: {error}")
-                return
+        # Phase 1: All fast CPU-bound steps run under a spinner.
+        # Phase 2: Gemini response streams token-by-token (no blocked wait).
+        try:
+            with st.spinner("Retrieving and ranking relevant passages..."):
+                retrieval = retrieve_for_question(
+                    question,
+                    pipeline,
+                    st.session_state.memory,
+                    enable_multi_query=enable_multi_query,
+                )
+        except Exception as error:
+            st.error(f"Something went wrong during retrieval: {error}")
+            return
 
-        st.markdown(result["answer"])
-        render_sources(result["sources"])
-        if show_debug:
-            render_debug_panel(result["debug"])
+        if retrieval["no_results"]:
+            answer_text = "I could not find anything related to that in the indexed documents."
+            st.markdown(answer_text)
+            render_sources([])
+            if show_debug:
+                render_debug_panel(retrieval["debug"], retrieval.get("timings"))
+        else:
+            # Phase 2: stream the Gemini answer live.
+            if config.ENABLE_STREAMING:
+                t0 = time.perf_counter()
+                with st.spinner("Generating answer..."):
+                    answer_text = generate_streaming_answer(
+                        question, retrieval["context_text"], st.session_state.memory
+                    )
+                retrieval["timings"]["generate_answer_s"] = round(
+                    time.perf_counter() - t0, 3
+                )
+                retrieval["timings"]["total_s"] = round(
+                    retrieval["timings"].get("total_retrieval_s", 0)
+                    + retrieval["timings"]["generate_answer_s"],
+                    3,
+                )
+            else:
+                answer_text = generate_answer(
+                    question, retrieval["context_text"], st.session_state.memory
+                )
+                st.markdown(answer_text)
+
+            sources = [describe_source(doc) for doc in retrieval["selected"]]
+            render_sources(sources)
+            if show_debug:
+                render_debug_panel(retrieval["debug"], retrieval.get("timings"))
+
+        result_answer = answer_text if "answer_text" in locals() else "(no answer)"
+        result_sources = sources if ("sources" in locals() and not retrieval["no_results"]) else []
 
     # Save the turn in both places: the LLM's memory and the on-screen log.
-    add_exchange(st.session_state.memory, question, result["answer"])
+    _final_answer = answer_text if "answer_text" in locals() else ""
+    _final_sources = sources if ("sources" in locals() and not retrieval["no_results"]) else []
+    _final_debug = retrieval["debug"] if "retrieval" in locals() else {}
+
+    add_exchange(st.session_state.memory, question, _final_answer)
     st.session_state.messages.append(
         {
             "role": "assistant",
-            "content": result["answer"],
-            "sources": result["sources"],
-            "debug": result["debug"],
+            "content": _final_answer,
+            "sources": _final_sources,
+            "debug": _final_debug,
         }
     )
 

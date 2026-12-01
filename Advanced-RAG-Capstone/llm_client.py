@@ -34,6 +34,8 @@ def get_chat_model() -> Any:
             model=config.GEMINI_CHAT_MODEL,
             temperature=config.LLM_TEMPERATURE,
             api_key=config.GEMINI_API_KEY,
+            request_timeout=config.LLM_REQUEST_TIMEOUT_SECS,
+            retries=0,
         )
         # Automatic fallback models in case of quota exhaustion (e.g., 429 on free tier previews)
         fallback_candidates = ["gemini-flash-latest", "gemini-3.8-flash"]
@@ -42,6 +44,8 @@ def get_chat_model() -> Any:
                 model=m,
                 temperature=config.LLM_TEMPERATURE,
                 api_key=config.GEMINI_API_KEY,
+                request_timeout=config.LLM_REQUEST_TIMEOUT_SECS,
+                retries=0,
             )
             for m in fallback_candidates
             if m != config.GEMINI_CHAT_MODEL
@@ -55,6 +59,8 @@ def get_chat_model() -> Any:
             model=config.GROQ_CHAT_MODEL,
             temperature=config.LLM_TEMPERATURE,
             api_key=config.GROQ_API_KEY,
+            timeout=config.LLM_REQUEST_TIMEOUT_SECS,
+            max_retries=0,
         )
 
     from langchain_openai import ChatOpenAI
@@ -63,6 +69,8 @@ def get_chat_model() -> Any:
         model=config.OPENAI_CHAT_MODEL,
         temperature=config.LLM_TEMPERATURE,
         api_key=config.OPENAI_API_KEY,
+        timeout=config.LLM_REQUEST_TIMEOUT_SECS,
+        max_retries=0,
     )
 
 

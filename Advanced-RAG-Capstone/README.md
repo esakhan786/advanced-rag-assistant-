@@ -274,7 +274,8 @@ VECTOR_DB=faiss
 
 ### Building the Vector Index
 
-Build the local FAISS vector database from the sample documents:
+The app indexes documents automatically when you upload them. To build the
+sample index manually for offline use, run:
 ```bash
 python scripts/build_index.py
 ```
@@ -293,7 +294,12 @@ Launch the Streamlit interface:
 ```bash
 streamlit run app.py
 ```
-The app will open automatically in your browser at `http://localhost:8501`.
+Open `http://localhost:8501`, upload a PDF, DOCX, or TXT from the sidebar, and
+wait for the automatic indexing confirmation before asking questions. New
+uploads are added incrementally; existing documents are not re-embedded. Query
+expansion is off by default for faster answers and can be enabled in Assistant
+settings when broader recall is more important. Answers stream as they are
+generated.
 
 ---
 
@@ -313,7 +319,7 @@ Deploy your assistant to the web for free in under 2 minutes:
    LLM_PROVIDER = "gemini"
    ```
 5. Click **"Deploy"**!
-6. Once the app loads, click **"🔨 Build Vector DB"** in the sidebar to index the documents on the cloud instance.
+6. Once the app loads, upload documents in the sidebar; the app indexes them automatically.
 
 ---
 
